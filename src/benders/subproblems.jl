@@ -79,18 +79,34 @@ function fix_linking_variables!(m::Model,planning_sol::NamedTuple,linking_variab
 	end
 end
 
-function solve_subproblem(m::Model,planning_sol::NamedTuple,linking_variables_sub::Vector{String},expect_feasible_subproblems::Bool)
+function solve_subproblem(m::Model,planning_sol::NamedTuple,linking_variables_sub::Vector{String},expect_feasible_subproblems::Bool; 
+    include_dispatch::Bool = false,
+    dispatch_features = nothing,
+    system_sub = nothing,
+    get_flow_func = nothing)
 	
     ### Solve the operational subproblem. If it is infeasible, compute feasibility cuts.
 
 	fix_linking_variables!(m,planning_sol,linking_variables_sub)
 
 	optimize!(m)
+
+    dispatch = DataFrame()
 	
 	if has_values(m)
 		op_cost = objective_value(m);
 		lambda = [dual(FixRef(variable_by_name(m,y))) for y in linking_variables_sub];
 		theta_coeff = 1;	
+
+        if include_dispatch && system_sub !== nothing
+            try
+                dispatch = get_flow_func(system_sub)
+            catch err
+                @warn "Dispatch extraction failed on worker; skipping dispatch"
+                dispatch = DataFrame()
+            end
+        end
+
     elseif expect_feasible_subproblems==true
         compute_conflict!(m)
             list_of_conflicting_constraints = ConstraintRef[];
@@ -135,19 +151,29 @@ function solve_subproblem(m::Model,planning_sol::NamedTuple,linking_variables_su
 
 	end
     
-	return (op_cost=op_cost,lambda = lambda,theta_coeff=theta_coeff)
+	return (op_cost=op_cost,lambda = lambda,theta_coeff=theta_coeff, dispatch = dispatch)
 
 end
 
 
-function solve_local_subproblems(subproblem_local::Vector{Dict{Any,Any}},planning_sol::NamedTuple, expect_feasible_subproblems::Bool)
+function solve_local_subproblems(subproblem_local::Vector{Dict{Any,Any}},planning_sol::NamedTuple, expect_feasible_subproblems::Bool;
+    include_dispatch::Bool = false,
+    dispatch_features = nothing,
+    get_flow_func = nothing)
 
     local_sol=Dict();
     for sp in subproblem_local
         m = sp[:model];
         linking_variables_sub = sp[:linking_variables_sub]
-        w = sp[:subproblem_index];
-		local_sol[w] = solve_subproblem(m,planning_sol,linking_variables_sub,expect_feasible_subproblems);
+        w = sp[:subproblem_index]
+        system_sub = sp[:system_local];
+
+		local_sol[w] = solve_subproblem(m, planning_sol, linking_variables_sub, expect_feasible_subproblems;
+            include_dispatch=include_dispatch,
+            dispatch_features=dispatch_features,
+            system_sub=system_sub,
+            get_flow_func=get_flow_func
+        )
     end
     return local_sol
 end
@@ -180,7 +206,10 @@ A merged dictionary containing results from all subproblems, where each entry co
 Uses `@sync` and `@async` for coordinated parallel execution, with results fetched from each worker
 and merged into a single dictionary containing all subproblem solutions.
 """
-function solve_subproblems(m_subproblems::DArray{Dict{Any, Any}, 1, Vector{Dict{Any, Any}}},planning_sol::NamedTuple,expect_feasible_subproblems::Bool)
+function solve_subproblems(m_subproblems::DArray{Dict{Any, Any}, 1, Vector{Dict{Any, Any}}},planning_sol::NamedTuple,expect_feasible_subproblems::Bool;
+    include_dispatch::Bool = false,
+    dispatch_features = nothing,
+    get_flow_func = nothing)
 
     p_id = workers();
     np_id = length(p_id);
@@ -188,7 +217,10 @@ function solve_subproblems(m_subproblems::DArray{Dict{Any, Any}, 1, Vector{Dict{
     sub_results = [Dict() for k in 1:np_id];
 
     @sync for k in 1:np_id
-              @async sub_results[k]= @fetchfrom p_id[k] solve_local_subproblems(localpart(m_subproblems),planning_sol,expect_feasible_subproblems); ### This is equivalent to fetch(@spawnat p .....)
+              @async sub_results[k]= @fetchfrom p_id[k] solve_local_subproblems(localpart(m_subproblems),planning_sol,expect_feasible_subproblems;
+              include_dispatch=include_dispatch,
+              dispatch_features=dispatch_features,
+              get_flow_func=get_flow_func); ### This is equivalent to fetch(@spawnat p .....)
     end
 
 	sub_results = merge(sub_results...);
@@ -197,9 +229,15 @@ function solve_subproblems(m_subproblems::DArray{Dict{Any, Any}, 1, Vector{Dict{
 end
 
 
-function solve_subproblems(m_subproblems::Vector{Dict{Any, Any}},planning_sol::NamedTuple,expect_feasible_subproblems::Bool)
+function solve_subproblems(m_subproblems::Vector{Dict{Any, Any}},planning_sol::NamedTuple,expect_feasible_subproblems::Bool;
+    include_dispatch::Bool = false,
+    dispatch_features = nothing,
+    get_flow_func = nothing)
     
-    sub_results = solve_local_subproblems(m_subproblems,planning_sol,expect_feasible_subproblems); 
+    sub_results = solve_local_subproblems(m_subproblems,planning_sol,expect_feasible_subproblems;
+    include_dispatch = include_dispatch,
+    dispatch_features     = dispatch_features,
+    get_flow_func    = get_flow_func); 
 
     return sub_results
 end
