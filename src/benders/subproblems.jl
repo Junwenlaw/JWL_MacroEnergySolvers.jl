@@ -89,7 +89,9 @@ function solve_subproblem(m::Model,planning_sol::NamedTuple,linking_variables_su
 
 	fix_linking_variables!(m,planning_sol,linking_variables_sub)
 
+    start_subop_run = time();
 	optimize!(m)
+    cpu_subop_run = time()-start_subop_run;
 
     dispatch = DataFrame()
 	
@@ -151,7 +153,7 @@ function solve_subproblem(m::Model,planning_sol::NamedTuple,linking_variables_su
 
 	end
     
-	return (op_cost=op_cost,lambda = lambda,theta_coeff=theta_coeff, dispatch = dispatch)
+	return (op_cost=op_cost,lambda = lambda,theta_coeff=theta_coeff, dispatch = dispatch, cpu_subop_run = cpu_subop_run)
 
 end
 
@@ -241,3 +243,91 @@ function solve_subproblems(m_subproblems::Vector{Dict{Any, Any}},planning_sol::N
 
     return sub_results
 end
+
+
+##For partial SP solve
+
+function solve_local_subproblems_subset(
+    subproblem_local::Vector{Dict{Any,Any}},
+    planning_sol::NamedTuple,
+    expect_feasible_subproblems::Bool,
+    solve_set::Set{Int};
+    include_dispatch::Bool = false,
+    dispatch_features = nothing,
+    get_flow_func = nothing
+)
+    local_sol = Dict{Any,Any}()
+
+    for sp in subproblem_local
+        w = sp[:subproblem_index]
+        w in solve_set || continue
+
+        m = sp[:model]
+        linking_variables_sub = sp[:linking_variables_sub]
+        system_sub = sp[:system_local]
+
+        local_sol[w] = solve_subproblem(
+            m, planning_sol, linking_variables_sub, expect_feasible_subproblems;
+            include_dispatch = include_dispatch,
+            dispatch_features = dispatch_features,
+            system_sub = system_sub,
+            get_flow_func = get_flow_func
+        )
+    end
+
+    return local_sol
+end
+
+function solve_subproblems_subset(
+    m_subproblems::DistributedArrays.DArray{Dict{Any, Any}, 1, Vector{Dict{Any, Any}}},
+    planning_sol::NamedTuple,
+    expect_feasible_subproblems::Bool,
+    solve_ws::Vector{Int};
+    include_dispatch::Bool = false,
+    dispatch_features = nothing,
+    get_flow_func = nothing
+)
+    p_id  = workers()
+    np_id = length(p_id)
+
+    solve_set = Set(solve_ws)
+    sub_results = [Dict() for _ in 1:np_id]
+
+    @sync for k in 1:np_id
+        @async sub_results[k] = @fetchfrom p_id[k] solve_local_subproblems_subset(
+            localpart(m_subproblems),
+            planning_sol,
+            expect_feasible_subproblems,
+            solve_set;
+            include_dispatch = include_dispatch,
+            dispatch_features = dispatch_features,
+            get_flow_func = get_flow_func
+        )
+    end
+
+    return merge(sub_results...)
+end
+
+function solve_subproblems_subset(
+    m_subproblems::Vector{Dict{Any, Any}},
+    planning_sol::NamedTuple,
+    expect_feasible_subproblems::Bool,
+    solve_ws::Vector{Int};
+    include_dispatch::Bool = false,
+    dispatch_features = nothing,
+    get_flow_func = nothing
+)
+    solve_set = Set(solve_ws)
+
+    return solve_local_subproblems_subset(
+        m_subproblems,
+        planning_sol,
+        expect_feasible_subproblems,
+        solve_set;
+        include_dispatch = include_dispatch,
+        dispatch_features = dispatch_features,
+        get_flow_func = get_flow_func
+    )
+end
+
+

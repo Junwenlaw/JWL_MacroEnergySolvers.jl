@@ -23,6 +23,8 @@ function clustering_benders(output_path, setup::Dict, hours_per_subperiod, Clust
     W = last(cluster_results)[3]  # Weights
     M = last(cluster_results)[4]  # Centers or Medoids
     DistMatrix = last(cluster_results)[5]  # Pairwise distances
+    autoencoder_training_time = last(cluster_results)[6]
+    clustering_time = last(cluster_results)[7]
 
     A = Int.(A)
     M = Int.(M)
@@ -32,5 +34,5 @@ function clustering_benders(output_path, setup::Dict, hours_per_subperiod, Clust
         println()
     end
 
-    return (A, M, W)
+    return (A, M, W, autoencoder_training_time, clustering_time)
 end

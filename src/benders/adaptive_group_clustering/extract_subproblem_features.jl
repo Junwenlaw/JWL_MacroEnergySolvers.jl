@@ -1,4 +1,11 @@
-function extract_subproblem_features(subop_sol::Dict, subproblems, W::Vector{Int}, setup::Dict, reshape_wide_func, output_path; v::Bool=false)
+function extract_subproblem_features(
+    subop_sol::Dict, subproblems, W::Vector{Int}, setup::Dict, reshape_wide_func, output_path;
+    v::Bool=false,
+    lambda_idx_keep::Union{Nothing,Vector{Int}}=nothing,
+    co2_lambda_idxs::Union{Nothing,Vector{Int}}=nothing,
+    co2_scale_repeats::Int=0
+)
+
 
     if v
         println("=== Extract and Combine Benders Subproblem Features ===")
@@ -25,8 +32,15 @@ function extract_subproblem_features(subop_sol::Dict, subproblems, W::Vector{Int
         end
         dim_lambda = length(subop_sol[first_w].lambda)
 
-        lambda_cols = Symbol.("lambda_" .* string.(1:dim_lambda))
+        idx_keep = (lambda_idx_keep === nothing) ? collect(1:dim_lambda) : lambda_idx_keep
+        lambda_cols = Symbol.("lambda_" .* string.(idx_keep))
+
+        if v
+            println("Lambda columns used for clustering: $(lambda_cols)")
+        end
+
         X_lambda = DataFrame(; (col => Float64[] for col in lambda_cols)...)
+        
     end
 
     # ------------------ COST BLOCK --------------------
@@ -72,12 +86,14 @@ function extract_subproblem_features(subop_sol::Dict, subproblems, W::Vector{Int
 
 		# ---------------- LAMBDA ----------------
 		if include_lambda
-			λ = subop_sol[w].lambda
-			push!(X_lambda, λ')
-
+            λ = subop_sol[w].lambda
+            idx_keep = (lambda_idx_keep === nothing) ? collect(eachindex(λ)) : lambda_idx_keep
+            push!(X_lambda, permutedims([λ[i] for i in idx_keep]))            
+            
             if v
-                df = DataFrame((Symbol("lambda_$j") => λ[j] for j in eachindex(λ))...)
-                CSV.write(joinpath(w_folder, "lambda_block.csv"), df)
+                idx_keep = (lambda_idx_keep === nothing) ? collect(eachindex(λ)) : lambda_idx_keep
+                df = DataFrame((Symbol("lambda_$j") => λ[j] for j in idx_keep)...)
+                CSV.write(joinpath(w_folder, "lambda_block.csv"), df)                
             end
 		end
 
@@ -143,6 +159,32 @@ function extract_subproblem_features(subop_sol::Dict, subproblems, W::Vector{Int
 		end
     end
 
+    # ======================================================================
+    # 2.5 CO2 DUAL SCALING: duplicate CO2 lambda columns for weighted clustering
+    # ======================================================================
+    if include_lambda && X_lambda !== nothing && co2_lambda_idxs !== nothing && co2_scale_repeats > 1
+        #println("[CO2 Scaling Debug] Before duplication: X_lambda size = $(size(X_lambda)), columns = $(names(X_lambda))")
+
+        for idx in co2_lambda_idxs
+            col_name = Symbol("lambda_$idx")
+            if hasproperty(X_lambda, col_name)
+                for rep in 2:co2_scale_repeats
+                    X_lambda[!, Symbol("lambda_$(idx)_scaled_$(rep)")] = X_lambda[!, col_name]
+                end
+            end
+        end
+
+        #println("[CO2 Scaling Debug] After duplication: X_lambda size = $(size(X_lambda)), columns = $(names(X_lambda))")
+        #println("[CO2 Scaling Debug] First few rows:")
+        #show(stdout, first(X_lambda, min(5, nrow(X_lambda))); allcols=true)
+        #println()
+
+        # Write scaled lambda to CSV for inspection
+        #scaled_csv = joinpath(output_path, "X_lambda_co2_scaled.csv")
+        #CSV.write(scaled_csv, X_lambda)
+        #println("[CO2 Scaling Debug] Written to $scaled_csv")
+    end
+
     # Remove :time column but keep DataFrame
     if include_dispatch
         select!(X_dispatch, Not(:time))
@@ -188,10 +230,12 @@ function extract_subproblem_features(subop_sol::Dict, subproblems, W::Vector{Int
         @assert !isempty(dfs) "No features available."
     
         SubproblemFeatureDF = hcat(dfs...; makeunique=true)
-    
+
         # WRITE THE SAME FILE AS DISPATCH CASE
         n_subperiods = length(W)
         hours_per_subperiod = 1
+
+        # Debug: write clustering input for inspection
 
         if v
             println("Dispatch missing → using subperiod-level features only.")
